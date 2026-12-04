@@ -122,17 +122,45 @@ def parse_snapshot(snap, game_id):
     if not game["boxscore_complete"]:
         LOG.warning("Partial final game %s retained for retry: players=%s stars=%s table_headings=%r table_rows=%r",
                     game_id,len(game["players"]),len(stars),[t["heading"] for t in snap["tables"]],[len(t["rows"]) for t in snap["tables"]])
-    # Team stats are rendered as value / label / value, sometimes with line breaks.
-    stat_labels={"Goals":"goals","Shots":"shots","Hits":"hits","TOA":"time_on_attack",
-                 "Faceoffs%":"faceoff_pct","PIM":"penalty_minutes","Blocks":"blocks",
-                 "Takeaways":"takeaways","Giveaways":"giveaways","Interceptions":"interceptions"}
-    value_pattern=r"([+-]?\d+(?::\d{2})?%?)"
-    for label,key in stat_labels.items():
-        match=re.search(value_pattern+r"\s*"+re.escape(label)+r"\s*"+value_pattern,text,re.I)
-        if match:
-            game["team_stats"]["away"][key]=match.group(1)
-            game["team_stats"]["home"][key]=match.group(2)
+    game["team_stats"] = parse_team_stat_tables(snap.get("match_tables", []), game)
     return game
+
+
+def parse_team_stat_tables(tables, game):
+    """Use the team identities in the table, not the scoreboard's visual order."""
+    def aliases(name):
+        norm = " ".join(name.casefold().split())
+        return {norm} | {code.casefold() for code, full in TEAM_CODES.items()
+                         if norm in (code.casefold(), full.casefold())}
+
+    allowed = {side: aliases(game[side]["name"]) for side in ("home", "away")}
+    labels = {label.casefold(): key for label, key in STAT_KEYS.items()}
+    valid = r"[+-]?\d+(?::\d{2})?%?"
+    for table in tables:
+        if not table:
+            continue
+        ordered = []
+        for cell in table[0]:
+            name = " ".join(cell.casefold().split())
+            ordered.extend(side for side, values in allowed.items() if name in values)
+        if set(ordered) != {"home", "away"} or len(ordered) != 2:
+            continue
+        result = {"home": {}, "away": {}}
+        for cells in table[1:]:
+            if len(cells) != 3:
+                continue
+            left, label, right = (cell.strip() for cell in cells)
+            key = labels.get(label.casefold())
+            if key and re.fullmatch(valid, left) and re.fullmatch(valid, right):
+                result[ordered[0]][key] = left
+                result[ordered[1]][key] = right
+        if not result["home"] or any(
+            "goals" in result[side] and result[side]["goals"] != str(game[side]["score"])
+            for side in allowed
+        ):
+            continue
+        return result
+    return {"home": {}, "away": {}}
 
 EXTRACT_JS = r"""() => {
 const text=document.body.innerText || '';
@@ -180,7 +208,12 @@ const links=[...document.querySelectorAll('a[href*="/games/"]')].map(a=>{
  }
  return {href:a.getAttribute('href'),text:(a.innerText||'').trim(),context};
 });
-return {text,tables,links};
+// Keep the original order and empty header cells in three-column team tables.
+// Strip nothing but whitespace; team identity is checked again in Python.
+const match_tables=[...document.querySelectorAll('table')].map(table=>
+  [...table.rows].map(row=>[...row.cells].map(cell=>norm(cell.innerText||cell.textContent)))
+).filter(rows=>rows.some(row=>row.length===3&&/^goals$|^shots$|^hits$/i.test(row[1])));
+return {text,tables,links,match_tables};
 }"""
 
 async def get_page(browser,url,wait_for_games=False):
