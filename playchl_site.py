@@ -1,5 +1,7 @@
 """Public PlayCHL schedule and game-page adapter. No private API or credentials."""
 import asyncio
+from copy import deepcopy
+import time
 import logging
 import re
 from datetime import datetime, timezone
@@ -269,10 +271,73 @@ def _date_key(value):
             continue
     return datetime.min.replace(tzinfo=timezone.utc)
 
-async def fetch_playchl_games(limit=10,include_id=None,team_name=None):
+class AutomaticPollCache:
+    """Short-lived suppression of repeat reads; manual fetches never use it."""
+
+    def __init__(self):
+        self._entries = {}
+
+    def prune(self, monotonic):
+        self._entries = {gid: record for gid, record in self._entries.items()
+                         if record[0] > monotonic}
+
+    def get(self, entry, monotonic):
+        record = self._entries.get(entry["id"])
+        if record and record[0] > monotonic and record[1] == entry["card"]:
+            return True, deepcopy(record[2])
+        return False, None
+
+    def remember(self, entry, game, now, monotonic, *, read_succeeded):
+        # Retry new partial/unfinished games on the very next poll. Old
+        # incomplete cards may hydrate later, so retry them every hour.
+        start = entry["start"]
+        if game and game.get("boxscore_complete"):
+            ttl = 6 * 60 * 60
+        elif (read_succeeded and start is not None and entry["status"] and
+              (now - start).total_seconds() >= 48 * 60 * 60):
+            ttl = 60 * 60
+        else:
+            return
+        self._entries[entry["id"]] = (monotonic + ttl, entry["card"], deepcopy(game))
+
+
+def schedule_card_info(text, now):
+    """Read only a card's own time and final status, never its parent's text."""
+    card = " ".join((text or "").split())
+    status = re.search(r"\b(Sched(?:uled)?|Final(?:\s*/\s*(?:OT|SO))?|Forfeit|Cancelled|Canceled)\s*$",
+                       card, re.I)
+    status = status.group(1).casefold() if status else ""
+    match = re.match(
+        r"([A-Za-z]{3} \d{1,2})(?:,? (\d{4}))? (\d{1,2}:\d{2} [AP]M) UTC\b", card, re.I)
+    start = None
+    if match:
+        month_day, year, clock = match.groups()
+        years = (int(year),) if year else range(now.year - 1, now.year + 2)
+        candidates = []
+        for candidate in years:
+            try:
+                dt = datetime.strptime(f"{month_day} {candidate} {clock}", "%b %d %Y %I:%M %p")
+                candidates.append(dt.replace(tzinfo=timezone.utc))
+            except ValueError:
+                continue
+        start = min(candidates, key=lambda dt: abs((dt - now).total_seconds()), default=None)
+    return card, status, start
+
+
+def excluded_from_automatic_poll(entry, now):
+    status = entry["status"]
+    return (status in ("forfeit", "cancelled", "canceled") or
+            (status in ("sched", "scheduled") and entry["start"] is not None and entry["start"] > now))
+
+
+async def fetch_playchl_games(limit=10,include_id=None,team_name=None,*,poll_cache=None):
     """Fetch final games. limit=None scans every accessible matching schedule card."""
 
     results=[]
+    poll_cache = None if include_id or limit is None else poll_cache
+    now = datetime.now(timezone.utc)
+    if poll_cache is not None:
+        poll_cache.prune(time.monotonic())
     async with async_playwright() as p:
         browser=await p.chromium.launch(headless=True,args=["--no-sandbox"])
         try:
@@ -299,8 +364,10 @@ async def fetch_playchl_games(limit=10,include_id=None,team_name=None):
                 is_team=bool(team_name and re.search(r"Washington|Capitals|\bWSH\b",context,re.I))
                 date_match=re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4},\s+\d{1,2}:\d{2}\s*[AP]M\b",context,re.I)
                 date_text=date_match.group(0) if date_match else ""
+                card, status, start = schedule_card_info(link.get("text"), now)
                 entries.append({"id":gid,"context":context,"is_team":is_team,
-                                "date_text":date_text,"date":_date_key(context)})
+                                "date_text":date_text,"date":_date_key(context),
+                                "card":card,"status":status,"start":start})
             if include_id:
                 candidates=[{"id":include_id,"context":"","date":datetime.min.replace(tzinfo=timezone.utc)}]
             else:
@@ -309,23 +376,38 @@ async def fetch_playchl_games(limit=10,include_id=None,team_name=None):
                     candidates=team_entries
                 else:
                     candidates=entries
-                candidates.sort(key=lambda entry:entry["date"],reverse=True)
+                if poll_cache is not None:
+                    candidates = [entry for entry in candidates if not excluded_from_automatic_poll(entry, now)]
+                candidates.sort(key=lambda entry: (entry["start"] if poll_cache is not None else None)
+                                or entry["date"], reverse=True)
                 # Check a larger candidate window, then select the newest complete final games.
                 candidate_limit=max(limit*10,100) if limit else len(candidates)
                 candidates=candidates[:candidate_limit]
-            LOG.info("PlayCHL schedule discovered %s unique game links; %s team cards matched; checking %s candidates for newest %s complete games",
+            LOG.info("PlayCHL discovered %s unique links; %s team cards matched; considering %s candidates for up to %s final reports",
                      len(entries),sum(1 for entry in entries if entry["is_team"]),len(candidates),limit)
             semaphore=asyncio.Semaphore(5)
+            detail_visits = cache_hits = 0
             async def fetch_one(entry):
+                nonlocal detail_visits, cache_hits
                 gid=entry["id"]
+                if poll_cache is not None:
+                    hit, game = poll_cache.get(entry, time.monotonic())
+                    if hit:
+                        cache_hits += 1
+                        return game
                 async with semaphore:
                     best=None
                     best_quality=-1
+                    read_succeeded = False
                     for attempt in range(1,3):
                         try:
+                            detail_visits += 1
                             snap=await get_page(browser,f"{BASE}/games/{gid}")
                             game=parse_snapshot(snap,gid)
-                            if game and not game.get("date") and entry.get("date_text"):
+                            read_succeeded = True
+                            if game and poll_cache is not None and entry.get("start") is not None:
+                                game["date"] = entry["start"].isoformat()
+                            elif game and not game.get("date") and entry.get("date_text"):
                                 game["date"]=entry["date_text"]
                             if game and team_name:
                                 names=[str(game.get(side,{}).get("name","")).casefold() for side in ("home","away")]
@@ -338,6 +420,9 @@ async def fetch_playchl_games(limit=10,include_id=None,team_name=None):
                                 if quality>best_quality:
                                     best,best_quality=game,quality
                                 if game.get("boxscore_complete"):
+                                    if poll_cache is not None:
+                                        poll_cache.remember(entry, game, now, time.monotonic(),
+                                                            read_succeeded=True)
                                     return game
                             if attempt<2 and (not game or not game.get("boxscore_complete")):
                                 LOG.info("Retrying incomplete PlayCHL game %s (attempt %s/2)",gid,attempt+1)
@@ -345,9 +430,15 @@ async def fetch_playchl_games(limit=10,include_id=None,team_name=None):
                         except Exception:
                             LOG.exception("Unable to parse PlayCHL game %s (attempt %s)",gid,attempt)
                             if attempt<2:await asyncio.sleep(2)
+                    if poll_cache is not None:
+                        poll_cache.remember(entry, best, now, time.monotonic(),
+                                            read_succeeded=read_succeeded)
                     return best
             fetched=await asyncio.gather(*(fetch_one(entry) for entry in candidates))
             results.extend(game for game in fetched if game)
+            if poll_cache is not None:
+                LOG.info("Automatic PlayCHL scan: %s detail visits, %s cached candidates",
+                         detail_visits, cache_hits)
         finally:
             await browser.close()
     results.sort(key=lambda game:_date_key(game.get("date")),reverse=True)

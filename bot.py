@@ -17,7 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands,tasks
 from report import validate,three_stars,stat_line,render_card,summary,num,label
-from playchl_site import fetch_playchl_games
+from playchl_site import AutomaticPollCache, fetch_playchl_games
 
 logging.basicConfig(level=logging.INFO)
 log=logging.getLogger('playchl.matchreports')
@@ -275,10 +275,14 @@ def auto_post_cutoff():
         log.error("Invalid AUTO_POST_SINCE %r: expected YYYY-MM-DD; disabling automatic historical posting",AUTO_POST_SINCE)
         return datetime.max.replace(tzinfo=timezone.utc)
 
+automatic_poll_cache = AutomaticPollCache()
+
+
 async def fetch_recent_games():
     """Scheduled polling always uses the recent PlayCHL schedule, not manual backfill IDs."""
     if not FEED_URL:
-        games=await fetch_playchl_games(limit=PLAYCHL_LOOKBACK,team_name=TARGET_TEAM_NAME) if PLAYCHL_PUBLIC else []
+        games=await fetch_playchl_games(limit=PLAYCHL_LOOKBACK,team_name=TARGET_TEAM_NAME,
+                                         poll_cache=automatic_poll_cache) if PLAYCHL_PUBLIC else []
         games=[game for game in games if is_target_game(game)]
     else:
         games=await fetch_feed()
@@ -290,7 +294,9 @@ async def poll_games():
     if not FEED_URL and not PLAYCHL_PUBLIC:return
     try:
         games=await fetch_recent_games()
-        log.info('Automatic schedule poll found %d complete %s games',len(games),TARGET_TEAM_NAME)
+        complete = sum(bool(game.get('boxscore_complete')) for game in games)
+        log.info('Automatic schedule poll found %d %s final reports (%d complete, %d partial)',
+                 len(games), TARGET_TEAM_NAME, complete, len(games) - complete)
         # First successful discovery creates a baseline; never dump old games into Discord.
         if PLAYCHL_PUBLIC and not FEED_URL and games:
             with db() as conn:
